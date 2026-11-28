@@ -613,6 +613,20 @@ pub fn perform_phase_vocoder_analysis<const N: usize, const HALF_N: usize>(
 
 // Phase vocoder synthesis function
 #[inline(always)]
+pub(crate) fn advance_synthesis_phase<const N: usize>(
+    frequency: f32,
+    bin: usize,
+    phase: f32,
+    hop_size: usize,
+) -> f32 {
+    let bin_deviation = frequency - bin as f32;
+    let mut phase_diff = bin_deviation * 2.0 * PI * hop_size as f32 / N as f32;
+    let bin_centre_frequency = 2.0 * PI * bin as f32 / N as f32;
+    phase_diff += bin_centre_frequency * hop_size as f32;
+    wrap_phase(phase + phase_diff)
+}
+
+#[inline(always)]
 pub fn perform_phase_vocoder_synthesis<const N: usize>(
     synthesis_magnitudes: &mut [f32; N],
     synthesis_frequencies: &mut [f32; N],
@@ -622,13 +636,12 @@ pub fn perform_phase_vocoder_synthesis<const N: usize>(
 ) {
     for i in 0..N / 2 {
         let amplitude = synthesis_magnitudes[i];
-        let bin_deviation = synthesis_frequencies[i] - i as f32;
-
-        let mut phase_diff = bin_deviation * 2.0 * PI * hop_size as f32 / N as f32;
-        let bin_centre_frequency = 2.0 * PI * i as f32 / N as f32;
-        phase_diff += bin_centre_frequency * hop_size as f32;
-
-        let out_phase = wrap_phase(last_output_phases[i] + phase_diff);
+        let out_phase = advance_synthesis_phase::<N>(
+            synthesis_frequencies[i],
+            i,
+            last_output_phases[i],
+            hop_size,
+        );
         last_output_phases[i] = out_phase;
 
         let (sin, cos) = super::trigonometry::sin_cos(out_phase);
