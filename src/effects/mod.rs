@@ -86,6 +86,23 @@ where
     let period_pitch = source_pitch
         .unwrap_or_else(|| frequency_analysis::find_pitch_harmony(unwrapped_buffer, config));
 
+    // A disconnected mic delivers exact zeros. With no tracked pitch, the
+    // unvoiced spectrum is also zero. Preserve phase history for the next
+    // audible frame while skipping both transforms and the formant work.
+    if source_pitch == Some(0.0)
+        && config.magnitude_threshold >= 0.0
+        && unwrapped_buffer.iter().all(|sample| sample.to_bits() == 0)
+    {
+        last_input_phases[..HALF_N].fill(0.0);
+        for (bin, phase) in last_output_phases[..HALF_N].iter_mut().enumerate() {
+            *phase = frequency_analysis::advance_synthesis_phase::<N>(0.0, bin, *phase, hop_size);
+        }
+        if let Some(ratio) = correction_state {
+            *ratio = 1.0;
+        }
+        return [0.0; N];
+    }
+
     let analysis_window_buffer = F::get_hann_window();
     let mut full_spectrum = [microfft::Complex32 { re: 0.0, im: 0.0 }; N];
     let mut analysis_magnitudes = [0.0; HALF_N];
@@ -378,6 +395,19 @@ where
 {
     let hop_size = (N as f32 * config.hop_ratio) as usize;
     let analysis_window_buffer = F::get_hann_window();
+    let playing_note = settings.note != 0;
+    let pitch_shift_ratio = settings.octave_ratio;
+    let passthrough = settings.formant == 0 && pitch_shift_ratio > 0.99 && pitch_shift_ratio < 1.01;
+    if passthrough && unwrapped_buffer.iter().all(|sample| sample.to_bits() == 0) {
+        // Dry still plays the keypad carrier over a disconnected mic.
+        return match synth_buffer {
+            Some(carrier) if playing_note => {
+                core::array::from_fn(|i| carrier[i] * 0.04 * analysis_window_buffer[i])
+            }
+            _ => [0.0; N],
+        };
+    }
+
     let mut full_spectrum = [microfft::Complex32 { re: 0.0, im: 0.0 }; N];
     let mut analysis_magnitudes = [0.0; HALF_N];
     let mut analysis_frequencies = [0.0; HALF_N];
@@ -386,7 +416,6 @@ where
     let mut envelope = [1.0f32; HALF_N];
 
     let formant = settings.formant;
-    let note = settings.note;
 
     // Apply windowing
     for i in 0..N {
@@ -397,10 +426,8 @@ where
     let fft_result = F::forward_fft(unwrapped_buffer);
 
     // Dry mode has no pitch correction, so the octave ratio is the whole shift.
-    let pitch_shift_ratio = settings.octave_ratio;
-
     // If no effects, just pass through
-    if formant == 0 && (pitch_shift_ratio > 0.99 && pitch_shift_ratio < 1.01) {
+    if passthrough {
         // Direct pass-through - just copy spectrum
         full_spectrum[..HALF_N].copy_from_slice(&fft_result[..HALF_N]);
         for i in 1..HALF_N {
@@ -470,7 +497,6 @@ where
     let time_domain_result = F::inverse_fft(&mut full_spectrum);
     let mut output_samples = [0.0f32; N];
 
-    let playing_note = note != 0;
     for i in 0..N {
         let vocals = time_domain_result[i].re;
         let synth = if let Some(ref synth_buf) = synth_buffer {
@@ -830,7 +856,53 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::{pitch_correction, process_dry_generic};
+    use crate::dsp::{Fft1024, FftOps};
     use crate::{MusicalSettings, ProcessingMode, VocalEffectsConfig, process_vocal_effects_512};
+
+    #[test]
+    fn silent_pitch_frame_preserves_phase_and_releases_correction() {
+        let config = VocalEffectsConfig::default();
+        let settings =
+            MusicalSettings { formant: 1, octave_ratio: 2.0, ..MusicalSettings::default() };
+        let render = |source_pitch| {
+            let mut input = [0.0; 1024];
+            let mut input_phases = [0.5; 1024];
+            let mut output_phases = core::array::from_fn(|i| i as f32 / 200.0 - 2.5);
+            let mut ratio = 1.25;
+            let audio = pitch_correction::<1024, 512, Fft1024>(
+                &mut input,
+                &mut input_phases,
+                &mut output_phases,
+                ratio,
+                Some(&mut ratio),
+                source_pitch,
+                &config,
+                &settings,
+            );
+            (audio, input_phases, output_phases, ratio)
+        };
+        let silent = render(Some(0.0));
+        assert_eq!(silent, render(None));
+        assert!(silent.0.iter().all(|&sample| sample == 0.0));
+        assert_eq!(silent.3, 1.0);
+    }
+
+    #[test]
+    fn dry_keypad_carrier_still_plays_over_silence() {
+        let mut carrier = core::array::from_fn(|i| (i as f32 * 0.2).sin());
+        let audio = process_dry_generic::<1024, 512, Fft1024>(
+            &mut [0.0; 1024],
+            Some(&mut carrier),
+            &mut [0.0; 1024],
+            &mut [0.0; 1024],
+            &VocalEffectsConfig::default(),
+            &MusicalSettings { mode: ProcessingMode::Dry, note: 1, ..MusicalSettings::default() },
+        );
+        let expected = core::array::from_fn(|i| carrier[i] * 0.04 * Fft1024::get_hann_window()[i]);
+        assert_eq!(audio, expected);
+        assert!(audio.iter().any(|sample| sample.abs() > 0.03));
+    }
 
     fn sine_wave_512(freq_hz: f32, sample_rate: f32) -> [f32; 512] {
         let mut buf = [0.0f32; 512];
