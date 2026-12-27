@@ -1,18 +1,13 @@
-//! Polyphonic vocal resynthesis: coherent harmonic regions, one shared IFFT.
+//! Polyphonic harmonic resynthesis with one shared inverse FFT.
 //!
-//! Bins belonging to a vocal harmonic move together, retaining their complex
-//! phase relationships. One accumulated fundamental phase offset per voice
-//! keeps its harmonics coherent as the sung pitch changes. Symmetric-window
-//! centre correction avoids cancellation during fractional-bin interpolation.
-//! Adapted to monophonic vocals from Laroche and Dolson's frequency-domain
-//! harmonizing method: <https://www.ee.columbia.edu/~dpwe/papers/LaroD99-pvoc.pdf>
+//! Pool the singer's spectral power around the requested harmonics. Their
+//! phases advance at MIDI pitch, independent of the detected source period.
+//! A low background tone can therefore no longer multiply every pitch shift.
 use crate::{
     MusicalSettings, VocalEffectsConfig,
     dsp::{Fft1024, FftOps, frequency_analysis, wrap_phase},
 };
 use core::f32::consts::TAU;
-use libm::{floorf, roundf};
-
 pub const HARMONY_VOICES: usize = 8;
 
 // A quarter-wave table gives 256 samples per turn using 260 bytes of flash.
@@ -38,7 +33,7 @@ const fn quarter_wave() -> [f32; 65] {
 }
 static QUARTER: [f32; 65] = quarter_wave();
 
-#[inline(always)]
+#[inline(never)]
 fn table_sin(index: usize) -> f32 {
     let index = index & 255;
     let offset = index & 63;
@@ -73,8 +68,6 @@ pub struct HarmonyState {
     initialized: [bool; HARMONY_VOICES],
     active: bool,
     pitch_history: [f32; 2048],
-    source_pitch: f32,
-    unvoiced_hops: u8,
 }
 
 impl Default for HarmonyState {
@@ -91,8 +84,6 @@ impl HarmonyState {
             initialized: [false; HARMONY_VOICES],
             active: false,
             pitch_history: [0.0; 2048],
-            source_pitch: 0.0,
-            unvoiced_hops: 0,
         }
     }
     pub fn reset(&mut self) {
@@ -102,8 +93,6 @@ impl HarmonyState {
             self.initialized.fill(false);
             self.active = false;
             self.pitch_history.fill(0.0);
-            self.source_pitch = 0.0;
-            self.unvoiced_hops = 0;
         }
     }
 
@@ -113,8 +102,6 @@ impl HarmonyState {
         self.phases.fill(0.0);
         self.targets.fill(0.0);
         self.initialized.fill(false);
-        self.source_pitch = 0.0;
-        self.unvoiced_hops = 0;
     }
 
     pub(crate) fn track_pitch(&mut self, input: &[f32], config: &VocalEffectsConfig) -> f32 {
@@ -198,91 +185,50 @@ pub fn process(
 #[inline(never)]
 pub fn process_with_fft<const N: usize, const HALF: usize, F: FftOps<N, HALF>>(
     input: &mut [f32; N],
-    input_phases: &mut [f32; N],
+    _input_phases: &mut [f32; N],
     envelope: &mut [f32; HALF],
-    inv_envelope: &mut [f32; HALF],
+    _inv_envelope: &mut [f32; HALF],
     state: &mut HarmonyState,
     config: &VocalEffectsConfig,
     settings: &MusicalSettings,
 ) -> [f32; N] {
     let hop = (N as f32 * config.hop_ratio) as usize;
-    let mut fundamental = state.track_pitch(input, config);
+    let period_pitch = state.track_pitch(input, config);
     let window = F::get_hann_window();
     for (sample, &w) in input.iter_mut().zip(window) {
         *sample *= w;
     }
     let fft = F::forward_fft(input);
     let mut spectrum = [microfft::Complex32 { re: 0.0, im: 0.0 }; N];
-    let mut magnitudes = [0.0; HALF];
-    let mut frequencies = [0.0; HALF];
-    frequency_analysis::perform_phase_vocoder_analysis::<N, HALF>(
-        fft,
-        input_phases,
-        &mut magnitudes,
-        &mut frequencies,
-        hop,
-    );
-    // The complete period identifies the register. Reinterpreting it from
-    // even/odd spectral balance makes a vowel change look like an octave jump.
-    // The period window lags fast slides and can reject them entirely. Follow
-    // the current spectral phase using the last instantaneous register, while
-    // allowing the complete period to identify a true large register change.
-    // Permit small estimator error at the range edge, but never let a cached
-    // bass estimate override a newly selected higher source range.
-    let floor = config.min_frequency.max(50.0) * 0.98;
-    let previous = if state.source_pitch >= floor {
-        state.source_pitch
-    } else {
-        0.0
-    };
-    let reference = if previous > 0.0
-        && (fundamental == 0.0 || (0.7..1.4).contains(&(fundamental / previous)))
-    {
-        previous
-    } else {
-        fundamental
-    };
-    if reference > 0.0 {
-        let peak = (1..HALF).max_by(|&a, &b| magnitudes[a].total_cmp(&magnitudes[b])).unwrap();
-        let measured = frequencies[peak] * config.sample_rate / N as f32;
-        let harmonic = roundf(measured / reference).max(1.0);
-        let refined = measured / harmonic;
-        let power = magnitudes.iter().map(|m| m * m).sum::<f32>();
-        // White noise normally has only ~1% of its energy in its strongest bin.
-        // Do not turn an unvoiced consonant into a remembered pitched voice.
-        let tonal = magnitudes[peak] > config.magnitude_threshold
-            && magnitudes[peak] * magnitudes[peak] > 0.04 * power;
-        if tonal && refined >= floor && (refined / reference - 1.0).abs() < 0.12 {
-            fundamental = refined;
+    // The packed Nyquist coefficient is not DC. The public scratch
+    // arguments remain compatible with the other streaming kernels.
+    fft[0].im = 0.;
+    envelope[0] = 0.;
+    let bin_hz = config.sample_rate / N as f32;
+    let mut peak = 1;
+    let mut total = 0.0;
+    let mut air = 0.;
+    for i in 1..HALF {
+        let p = fft[i].re * fft[i].re + fft[i].im * fft[i].im;
+        total += p;
+        if i as f32 * bin_hz > 3000. {
+            air += p;
+        }
+        envelope[i] = p;
+        if p > envelope[peak] {
+            peak = i;
         }
     }
-    if fundamental > 0.0 {
-        state.source_pitch = fundamental;
-        state.unvoiced_hops = 0;
-    } else {
-        state.unvoiced_hops = state.unvoiced_hops.saturating_add(1);
-        if state.unvoiced_hops > 48 {
-            state.source_pitch = 0.0;
-        }
-    }
-
-    // Refresh the O(N) envelope each hop. A silence-cached envelope must not
-    // erase the start of a word for up to the old 85ms refresh interval.
-    let width = N / 64;
-    let mut sum: f32 = magnitudes[..=width].iter().sum();
-    let (mut lo, mut hi) = (0, width);
-    for i in 0..HALF {
-        envelope[i] = sum / (hi - lo + 1) as f32;
-        inv_envelope[i] = 1.0 / envelope[i].max(1e-6);
-        if hi + 1 < HALF {
-            hi += 1;
-            sum += magnitudes[hi];
-        }
-        if lo + width < i + 1 {
-            sum -= magnitudes[lo];
-            lo += 1;
-        }
-    }
+    // A slide can lose period correlation while retaining a clear spectral
+    // peak. Do not synthesize pitched harmonics from hiss or breath.
+    let peak_hz = peak as f32 * bin_hz;
+    let voiced = total > 1e-9
+        && envelope[peak] > total * 0.06
+        && air < 0.24 * total
+        && (period_pitch > 0. || (peak_hz > config.min_frequency && peak_hz < 1900.));
+    // A single Hann lobe should transpose to one tone even across octaves.
+    let single_tone =
+        envelope[peak - 1] + envelope[peak] + envelope[(peak + 1).min(HALF - 1)] > total * 0.975;
     let (slots, initialize, count) = state.assign(&settings.midi_frequencies);
     let mut voice_gains = [0.0_f32; 8];
     for &slot in &slots[..count] {
@@ -293,7 +239,6 @@ pub fn process_with_fft<const N: usize, const HALF: usize, F: FftOps<N, HALF>>(
             }
         }
     }
-    let voiced = fundamental.is_finite() && fundamental > 0.001;
     let voice_count = if voiced { count } else { 0 };
     let lead = if config.harmony_lead_gain.is_finite() {
         config.harmony_lead_gain.clamp(0.0, 1.0)
@@ -304,15 +249,11 @@ pub fn process_with_fft<const N: usize, const HALF: usize, F: FftOps<N, HALF>>(
     let dry_gain = if !voiced && count > 0 {
         // Noise/consonants are shared once. Match the RMS scale of the averaged
         // independent voiced parts instead of jumping to unity at every dropout.
-        if lead == 0.0 && slots[..count].iter().all(|&slot| voice_gains[slot] == 1.0) {
-            1.0 / libm::sqrtf(count as f32)
-        } else {
-            let power = slots[..count]
-                .iter()
-                .map(|&slot| voice_gains[slot] * voice_gains[slot])
-                .sum::<f32>();
-            libm::sqrtf(lead * lead + power) / (lead + count as f32)
-        }
+        let power = slots[..count]
+            .iter()
+            .map(|&slot| voice_gains[slot] * voice_gains[slot])
+            .sum::<f32>();
+        libm::sqrtf(lead * lead + power) / (lead + count as f32)
     } else {
         lead * normalization
     };
@@ -322,74 +263,89 @@ pub fn process_with_fft<const N: usize, const HALF: usize, F: FftOps<N, HALF>>(
     }
 
     if voiced {
-        let bin_hz = config.sample_rate / N as f32;
-        let centre_phase = core::f32::consts::PI * ((N - 1) as f32 / N as f32);
+        let mut breath_gain = 0.0;
         for &slot in &slots[..count] {
-            let difference = state.targets[slot] - fundamental;
+            let target = state.targets[slot];
             if initialize[slot] {
-                state.phases[slot] = 0.0;
+                state.phases[slot] = 0.;
             }
             state.phases[slot] =
-                wrap_phase(state.phases[slot] + TAU * difference * hop as f32 / config.sample_rate);
-            if voice_gains[slot] == 0.0 {
-                state.initialized[slot] = true;
+                wrap_phase(state.phases[slot] + TAU * target * hop as f32 / config.sample_rate);
+            state.initialized[slot] = true;
+            let gain = voice_gains[slot] * normalization;
+            if gain == 0.0 {
                 continue;
             }
-            let mut previous_harmonic = 0;
-            let (mut shift, mut fraction) = (0_i32, 0.0);
-            let (mut low_rotation, mut high_rotation) = ((0.0, 0.0), (0.0, 0.0));
-            for i in 1..HALF {
-                if magnitudes[i] <= config.magnitude_threshold {
-                    continue;
+            // Preserve phase for a sustained unison with the original lead.
+            if single_tone && (target - period_pitch).abs() < 0.002 * target {
+                for i in 1..HALF {
+                    spectrum[i] += fft[i] * gain;
                 }
-                // Phase-derived frequency keeps a low vocal's whole FFT lobe
-                // together. Bin centres alone can split a 90 Hz tone into
-                // differently shifted partials. Retain bin-centre ownership for
-                // invalid estimates or values beyond a two-bin neighbourhood.
-                let measured = frequencies[i];
-                let position =
-                    if measured.is_finite() && measured > 0.0 && (measured - i as f32).abs() <= 2.0
-                    {
-                        measured
-                    } else {
-                        i as f32
-                    };
-                let harmonic = (roundf(position * bin_hz / fundamental) as usize).max(1);
-                let delta = harmonic as f32 * difference / bin_hz;
-                if !delta.is_finite() || delta.abs() > N as f32 {
-                    continue;
+                continue;
+            }
+            breath_gain += gain;
+            let step = target / bin_hz;
+            let mut previous = 1;
+            let mut carry = 0.;
+            // Bound work even for sub-audio MIDI notes. Split each bin's
+            // power between adjacent harmonics rather than switching bins
+            // abruptly as a formant crosses a band edge.
+            for h in 1..=96 {
+                let pos = step * h as f32;
+                let bin = pos as usize;
+                if pos + 3.0 >= HALF as f32 || (pos * bin_hz > 3100. && h > 1) {
+                    break;
                 }
-                if harmonic != previous_harmonic {
-                    shift = floorf(delta) as i32;
-                    fraction = delta - shift as f32;
-                    // Translate the whole harmonic lobe, preserving its complex
-                    // phase relationships. Interpolate around the window centre
-                    // so opposite-phase neighbouring FFT bins do not cancel.
-                    let phase = harmonic as f32 * state.phases[slot] - shift as f32 * centre_phase;
-                    low_rotation = sin_cos(wrap_phase(phase));
-                    high_rotation = sin_cos(wrap_phase(phase - centre_phase));
-                    previous_harmonic = harmonic;
+
+                let end = ((pos + step) as usize + 1).min(HALF);
+                let mut power = carry;
+                carry = 0.;
+                for (i, &energy) in envelope.iter().enumerate().take(end).skip(previous) {
+                    let f = ((i as f32 - pos) / step).max(0.);
+                    power += energy * (1. - f);
+                    carry += energy * f;
                 }
-                for (offset, weight, (sin, cos)) in
-                    [(0, 1.0 - fraction, low_rotation), (1, fraction, high_rotation)]
-                {
-                    let destination = i as i64 + shift as i64 + offset;
-                    let bin = destination.unsigned_abs() as usize;
-                    if bin >= HALF || weight <= 0.0 {
-                        continue;
-                    }
-                    let gain = inv_envelope[i]
-                        * envelope[bin]
-                        * weight
-                        * normalization
-                        * voice_gains[slot];
-                    let re = (fft[i].re * cos - fft[i].im * sin) * gain;
-                    let im = (fft[i].re * sin + fft[i].im * cos) * gain;
-                    spectrum[bin].re += re;
-                    spectrum[bin].im += if destination < 0 { -im } else { im };
+                // Maintain the requested fundamental even when a vowel has
+                // a weak first partial or the source is above the target.
+                if single_tone {
+                    power = total;
+                } else if h == 1 {
+                    power += 0.10 * total;
+                }
+                previous = end;
+                // Hann power is 1.5 times the energy at the central bin.
+                let amplitude =
+                    libm::sqrtf(power.max(0.) * (2. / 3.)) * gain / (1.0 + pos * bin_hz * 0.00020);
+                // A quadratic phase offset spreads high crests across a cycle.
+                let phase = h as f32 * (state.phases[slot] + 0.28 * h as f32);
+                let (s, c) = sin_cos(wrap_phase(phase));
+                // Alternating signs centre the lobe in the Hann window.
+                // Four taps interpolate between adjacent bin centres.
+                let z = microfft::Complex32::new(c, s)
+                    * amplitude
+                    * if bin.is_multiple_of(2) { 1. } else { -1. };
+                let f = pos - bin as f32;
+                let g = 1. - f;
+                let left = z * (0.5 * g * g);
+                if bin == 0 {
+                    // Reflect the negative-frequency tap of sub-bin bass notes.
+                    spectrum[1] -= left.conj();
+                } else {
+                    spectrum[bin - 1] -= left;
+                }
+                spectrum[bin] += z * (1. - f * f * (1.5 - 0.5 * f));
+                spectrum[bin + 1] -= z * (1. - g * g * (1.5 - 0.5 * g));
+                spectrum[bin + 2] += z * (0.5 * f * f);
+                if single_tone {
+                    break;
                 }
             }
-            state.initialized[slot] = true;
+        }
+        // Keep consonants in their original band once per frame.
+        for i in 1..HALF {
+            let hz = i as f32 * bin_hz;
+            let breath = ((hz - 2100.) / 1150.).clamp(0., 1.);
+            spectrum[i] += fft[i] * (breath_gain * breath * 0.85);
         }
     }
     // IFFT is linear, so adding independently phased complex voices first

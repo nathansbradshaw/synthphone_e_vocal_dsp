@@ -55,8 +55,13 @@ pub fn extract_simple_envelope<const HALF_N: usize>(
     analysis_magnitudes: &[f32; HALF_N],
     envelope: &mut [f32; HALF_N],
 ) {
-    const SMOOTH_BINS: usize = 8; // Small window for speed
+    smooth_magnitudes::<HALF_N, 8>(analysis_magnitudes, envelope);
+}
 
+pub(crate) fn smooth_magnitudes<const HALF_N: usize, const SMOOTH_BINS: usize>(
+    analysis_magnitudes: &[f32; HALF_N],
+    envelope: &mut [f32; HALF_N],
+) {
     for (i, slot) in envelope.iter_mut().enumerate() {
         let start = i.saturating_sub(SMOOTH_BINS);
         let end = (i + SMOOTH_BINS + 1).min(HALF_N);

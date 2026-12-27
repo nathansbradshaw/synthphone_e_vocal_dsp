@@ -104,7 +104,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let chord = [220.0, 261.63, 329.63];
     let mut oscillators = chord.map(|f| Oscillator::new(f, rate as f32, waveform));
     let carrier: Vec<f32> = (0..input.len())
-        .map(|_| oscillators.iter_mut().map(|o| o.next_value()).sum::<f32>() / chord.len() as f32)
+        .map(|_| oscillators.iter_mut().map(|o| o.next_carrier()).sum::<f32>() / chord.len() as f32)
         .collect();
 
     let config =

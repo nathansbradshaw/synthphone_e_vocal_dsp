@@ -5,7 +5,7 @@ use crate::{
     MusicalSettings, VocalEffectsConfig,
     dsp::{
         FftOps, calculate_pitch_shift, calculate_pitch_shift_with_state, extract_cepstral_envelope,
-        extract_simple_envelope, frequency_analysis,
+        frequency_analysis, smooth_magnitudes,
     },
 };
 
@@ -301,7 +301,7 @@ where
         sqrtf(modulator_fft[i].re * modulator_fft[i].re + modulator_fft[i].im * modulator_fft[i].im)
     });
     // Unvoiced detector: sibilants and plosive bursts put most of their energy
-    // above ~3 kHz, sung vowels well under 10%. Fully unvoiced at >= 40%.
+    // above ~3 kHz, sung vowels well under 10%. Fully unvoiced at >= 35%.
     let split = ((3000.0 * N as f32 / config.sample_rate) as usize).clamp(1, HALF_N - 1);
     let (mut total_power, mut high_power) = (0.0, 0.0);
     for (i, &m) in magnitudes.iter().enumerate().skip(1) {
@@ -311,7 +311,7 @@ where
         }
     }
     let unvoiced = if total_power > 0.0 {
-        ((high_power / total_power - 0.15) * 4.0).clamp(0.0, 1.0)
+        ((high_power / total_power - 0.10) * 4.0).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -320,20 +320,20 @@ where
     // its excitation, per-note faders and exact zero when all carriers are muted.
     let mut first = [0.0; HALF_N];
     let mut envelope = [0.0; HALF_N];
-    extract_simple_envelope(&magnitudes, &mut first);
-    extract_simple_envelope(&first, &mut envelope);
+    smooth_magnitudes::<HALF_N, 4>(&magnitudes, &mut first);
+    smooth_magnitudes::<HALF_N, 4>(&first, &mut envelope);
     // The carrier's own smoothed envelope flattens its spectral tilt: a
     // triangle or chord otherwise has almost nothing above its fundamentals
     // for the vocal formants to shape. The correction is scale invariant, so
-    // output stays linear in carrier level; the boost is capped at +40 dB.
+    // output stays linear in carrier level; the boost is capped at about +42 dB.
     for (slot, bin) in magnitudes.iter_mut().zip(carrier_fft.iter()) {
         *slot = sqrtf(bin.re * bin.re + bin.im * bin.im);
     }
-    let mut carrier_envelope = [0.0; HALF_N];
-    extract_simple_envelope(&magnitudes, &mut first);
-    extract_simple_envelope(&first, &mut carrier_envelope);
+    smooth_magnitudes::<HALF_N, 4>(&magnitudes, &mut first);
+    let carrier_envelope = &mut magnitudes;
+    smooth_magnitudes::<HALF_N, 4>(&first, carrier_envelope);
     let carrier_peak = carrier_envelope[1..].iter().fold(0.0f32, |a, &b| a.max(b));
-    let carrier_floor = (carrier_peak * 0.01).max(f32::MIN_POSITIVE);
+    let carrier_floor = (carrier_peak * 0.008).max(f32::MIN_POSITIVE);
     let ratio = match settings.formant {
         1 => settings.formant_male_ratio,
         2 => settings.formant_female_ratio,
@@ -345,20 +345,21 @@ where
         1.0
     };
     // A Hann-windowed sinusoid occupies ~N/2 summed magnitude. The smoother
-    // spans 17 bins; this fixed calibration keeps gain linear in the carrier.
-    let calibration = 34.0 / N as f32;
-    // Unvoiced frames crossfade from the carrier to the voice's own spectrum.
-    // Consonants follow the vocoded level (~0.7x the calibrated carrier peak,
-    // measured on real singing), so note faders still scale them and muting
-    // every note stays exactly silent. Never louder than the original voice.
-    let passthrough = unvoiced * (carrier_peak * calibration * 0.7).min(1.0);
+    // spans 9 bins; this fixed calibration keeps gain linear in the carrier.
+    let calibration = 18.0 / N as f32;
+    // Restore high-frequency articulation even in mixed vowel/consonant
+    // frames. Both paths follow carrier level, including an exact mute.
     for i in 1..HALF_N {
+        let freq = i as f32 * config.sample_rate / N as f32;
+        let blend = unvoiced.max(((freq - 2300.) / 1300.).clamp(0., 1.));
+        let passthrough = blend * carrier_peak * calibration * 0.74;
         let magnitude = sample_envelope(&envelope, i as f32 / ratio);
         let gain = if magnitude > config.magnitude_threshold {
             magnitude * calibration * carrier_peak / carrier_envelope[i].max(carrier_floor)
         } else {
             0.0
-        } * (1.0 - unvoiced);
+        } * (1.0 - blend)
+            / (1.0 + 0.00010 * freq);
         full_spectrum[i].re = carrier_fft[i].re * gain + modulator_fft[i].re * passthrough;
         full_spectrum[i].im = carrier_fft[i].im * gain + modulator_fft[i].im * passthrough;
         full_spectrum[N - i] = full_spectrum[i].conj();
