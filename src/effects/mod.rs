@@ -1,5 +1,6 @@
 use libm::{expf, floorf, sqrtf};
 pub mod harmony_stream;
+pub(crate) mod vocoder;
 
 use crate::{
     MusicalSettings, VocalEffectsConfig,

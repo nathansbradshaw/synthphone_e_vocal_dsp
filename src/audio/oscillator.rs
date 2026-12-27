@@ -26,15 +26,10 @@ impl Oscillator {
         self.freq = freq;
     }
 
-    /// Add a phase-locked ramp to sparse vocoder carriers before mixing notes.
-    /// Even harmonics cannot be recovered by boosting empty FFT bins.
-    #[inline(never)]
+    /// Keep the selected waveform intact. The streaming vocoder generates
+    /// its own high-band excitation for consonants after the voices are mixed.
     pub fn next_carrier(&mut self) -> f32 {
-        let value = self.next_value();
-        match self.waveform {
-            Waveform::Triangle | Waveform::Sine => value * 0.7 + 0.3 * (1.0 - 2.0 * self.phase),
-            _ => value,
-        }
+        self.next_value()
     }
 
     #[inline(never)]

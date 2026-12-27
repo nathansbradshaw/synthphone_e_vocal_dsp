@@ -9,7 +9,7 @@ A high-performance, real-time vocal effects library for embedded and desktop app
 ## ✨ Features
 
 - **🎵 Real-time Pitch Correction**: Phase vocoder-based vocal processing with musical key awareness
-- **🎤 Vocoder Effects**: Apply vocal formants to carrier signals for classic vocoder sounds
+- **🎤 Vocoder Effects** — The 1024-sample streaming API runs 28 paired band-pass channels. Supply overlapping frames and retain `VocalStreamState` between calls. Only the latest hop advances the filters. Set `vocoder_mix` to 1 for fully wet audio and `vocoder_consonants` to 0 to disable synthesized high-band noise. Legacy stateless calls retain the spectral vocoder.
 - **⚡ Ultra-low Latency**: Configurable FFT sizes from 512 to 4096 samples
 - **🎛️ Formant Processing**: Cepstral-based formant preservation and shifting
 - **🎹 Musical Intelligence**: Support for all 12 major and minor keys with automatic scale detection

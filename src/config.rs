@@ -33,6 +33,8 @@ pub struct VocalEffectsConfig {
     /// Vocode dry/wet blend: 0 preserves the original voice, 1 is full vocoder.
     /// Both paths use identical windows and overlap-add timing.
     pub vocoder_mix: f32,
+    /// Streaming channel vocoder high-band noise gain (0 = off, 1 = normal, 2 = maximum).
+    pub vocoder_consonants: f32,
 }
 
 impl Default for VocalEffectsConfig {
@@ -52,6 +54,7 @@ impl Default for VocalEffectsConfig {
             magnitude_threshold: 1e-6,
             harmony_lead_gain: 1.0,
             vocoder_mix: 1.0,
+            vocoder_consonants: 1.0,
         }
     }
 }

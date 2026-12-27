@@ -59,32 +59,77 @@ fn sparse_carriers_preserve_fricatives_and_mute_with_the_note() {
             let t = core::f32::consts::TAU * i as f32 / 48_000.0;
             0.1 * ((t * 5173.0).sin() + (t * 6719.0).sin())
         });
-        let run = |gain| {
-            let mut input = burst;
-            let mut carrier = excitation.map(|x| x * gain);
-            process_vocal_effects_1024_stream(
-                &mut input,
-                Some(&mut carrier),
-                &mut [0.; 1024],
-                &mut [0.; 1024],
-                &mut [1.; 512],
-                &mut [1.; 512],
-                &mut VocalStreamState::new(),
-                &VocalEffectsConfig { sample_rate: 48_000., vocoder_mix: 1., ..Default::default() },
-                &MusicalSettings { mode: ProcessingMode::Vocode, ..Default::default() },
-            )
+        let run = |gain, consonants, polarity| {
+            let mut state = VocalStreamState::new();
+            let mut input = [0.; 1024];
+            let mut carrier = [0.; 1024];
+            let mut output = [0.; 1024];
+            for start in (0..1024).step_by(256) {
+                input.copy_within(256.., 0);
+                carrier.copy_within(256.., 0);
+                for i in 0..256 {
+                    input[768 + i] = burst[start + i] * polarity;
+                    carrier[768 + i] = excitation[start + i] * gain;
+                }
+                output = process_vocal_effects_1024_stream(
+                    &mut input,
+                    Some(&mut carrier),
+                    &mut [0.; 1024],
+                    &mut [0.; 1024],
+                    &mut [1.; 512],
+                    &mut [1.; 512],
+                    &mut state,
+                    &VocalEffectsConfig { vocoder_consonants: consonants, ..Default::default() },
+                    &MusicalSettings { mode: ProcessingMode::Vocode, ..Default::default() },
+                );
+            }
+            output
         };
-        let full = run(1.0);
-        let quiet = run(0.125);
-        let window = Fft1024::get_hann_window();
-        let projection = full
-            .iter()
-            .zip(burst)
-            .zip(window)
-            .map(|((&y, x), &w)| y * x * w * w)
-            .sum::<f32>();
-        assert!(projection > 0.4, "lost high-band consonant: {projection}");
+        let full = run(1., 1., 1.);
+        let quiet = run(0.125, 1., 1.);
+        // Envelope detection is polarity independent. A dry mic bypass would invert.
+        assert_eq!(full, run(1., 1., -1.));
+        let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>();
+        assert!(energy(&full) > 0.01, "lost fricatives");
         assert!(quiet.iter().zip(full).all(|(&q, f)| (q - f * 0.125).abs() < 1e-6));
-        assert!(run(0.).iter().all(|&x| x == 0.));
+        assert!(run(0., 1., 1.).iter().all(|&x| x == 0.));
+        if matches!(waveform, Waveform::Sine) {
+            assert!(energy(&full) > 100. * energy(&run(1., 0., 1.)));
+        }
     }
+}
+
+#[test]
+fn only_the_new_hop_advances_the_bank_and_reset_drops_all_history() {
+    let run = |state: &mut VocalStreamState, history: f32, signal: f32| {
+        let mut mic = core::array::from_fn(|i| {
+            if i < 768 {
+                history
+            } else {
+                signal * (0.1 * i as f32).sin()
+            }
+        });
+        let mut synth = mic;
+        process_vocal_effects_1024_stream(
+            &mut mic,
+            Some(&mut synth),
+            &mut [0.; 1024],
+            &mut [0.; 1024],
+            &mut [1.; 512],
+            &mut [1.; 512],
+            state,
+            &VocalEffectsConfig::default(),
+            &MusicalSettings { mode: ProcessingMode::Vocode, ..Default::default() },
+        )
+    };
+    let mut a = VocalStreamState::new();
+    let mut b = VocalStreamState::new();
+    let first = run(&mut a, 0., 1.);
+    assert!(first[768..].iter().any(|x| x.abs() > 1e-4));
+    assert_eq!(first, run(&mut b, 0., 1.));
+    assert_eq!(run(&mut a, 0., 1.), run(&mut b, -0.8, 1.));
+    a.reset();
+    assert_eq!(run(&mut a, 0., 0.), [0.; 1024]);
+    a.reset();
+    assert_eq!(first, run(&mut a, 0., 1.));
 }

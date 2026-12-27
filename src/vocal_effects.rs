@@ -16,6 +16,7 @@ use crate::{
 /// Allocation-free streaming state. Each MIDI harmony retains a coherent phase offset.
 pub struct VocalStreamState {
     correction_ratio: f32,
+    vocoder: crate::effects::vocoder::Vocoder,
     harmony: crate::effects::harmony_stream::HarmonyState,
 }
 
@@ -29,11 +30,13 @@ impl VocalStreamState {
         Self {
             correction_ratio: 1.0,
             harmony: crate::effects::harmony_stream::HarmonyState::new(),
+            vocoder: crate::effects::vocoder::Vocoder::new(),
         }
     }
     pub fn reset(&mut self) {
         self.correction_ratio = 1.0;
         self.harmony.reset();
+        self.vocoder.reset();
     }
 }
 
@@ -50,6 +53,9 @@ pub fn process_vocal_effects_1024_stream(
     config: &VocalEffectsConfig,
     settings: &MusicalSettings,
 ) -> [f32; 1024] {
+    if settings.mode != ProcessingMode::Vocode {
+        state.vocoder.reset();
+    }
     if settings.mode == ProcessingMode::Harmony {
         state.correction_ratio = 1.0;
         crate::effects::harmony_stream::process(
@@ -93,11 +99,9 @@ pub fn process_vocal_effects_1024_stream(
                 config,
                 settings,
             ),
-            ProcessingMode::Vocode => process_vocode_generic::<1024, 512, Fft1024>(
+            ProcessingMode::Vocode => state.vocoder.process(
                 input,
                 carrier.expect("Carrier buffer required for vocode mode"),
-                input_phases,
-                output_phases,
                 config,
                 settings,
             ),
